@@ -72,6 +72,8 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.ui.SubtitleView
@@ -1396,28 +1398,58 @@ class CS3IPlayer : IPlayer {
                 // Allows any seeking to be +- 0.3s to allow for faster seeking
                 .setSeekParameters(SeekParameters(toleranceBeforeUs, toleranceAfterUs))
                 .setLoadControl(
-                    DefaultLoadControl.Builder()
-                        .setTargetBufferBytes(
-                            if (cacheSize <= 0) {
-                                DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES
-                            } else {
-                                if (cacheSize > Int.MAX_VALUE) Int.MAX_VALUE else cacheSize.toInt()
+                    run {
+                        val maxHeapBytes = Runtime.getRuntime().maxMemory()
+                        val isLowRamHeap = maxHeapBytes in 1L..(256L * 1024L * 1024L)
+                        val resolvedTargetBufferBytes = if (cacheSize <= 0L) {
+                            when {
+                                isLowRamHeap -> (maxHeapBytes * 0.28).toLong()
+                                    .coerceIn(16L * 1024L * 1024L, 48L * 1024L * 1024L)
+                                    .toInt()
+                                maxHeapBytes in 1L until (512L * 1024L * 1024L) -> (maxHeapBytes * 0.35).toLong()
+                                    .coerceIn(48L * 1024L * 1024L, 96L * 1024L * 1024L)
+                                    .toInt()
+                                else -> DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES
                             }
+                        } else {
+                            val safeCap = if (maxHeapBytes > 0L) (maxHeapBytes * 0.65).toLong() else Int.MAX_VALUE.toLong()
+                            minOf(cacheSize, safeCap, Int.MAX_VALUE.toLong())
+                                .coerceAtLeast(8L * 1024L * 1024L)
+                                .toInt()
+                        }
+                        val backBufferMs = if (isLowRamHeap) 10_000 else 30_000
+                        val retainBackBufferFromKeyframe = !isLowRamHeap
+                        val minBufferMs = if (isLowRamHeap) 15_000 else DefaultLoadControl.DEFAULT_MIN_BUFFER_MS
+                        val maxBufferMs = if (videoBufferMs <= 0L) {
+                            if (isLowRamHeap) 30_000 else DefaultLoadControl.DEFAULT_MAX_BUFFER_MS
+                        } else {
+                            maxOf(videoBufferMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), minBufferMs)
+                        }
+                        val bufferForPlaybackMs =
+                            if (isLowRamHeap) 1_500 else DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
+                        val bufferForPlaybackAfterRebufferMs =
+                            if (isLowRamHeap) 3_000 else DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+
+                        Log.i(
+                            TAG,
+                            "LoadControl: maxHeap=${maxHeapBytes / (1024 * 1024)}MB, lowRam=$isLowRamHeap, " +
+                                "targetBuffer=${if (resolvedTargetBufferBytes == DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES) "DEFAULT(144MB)" else "${resolvedTargetBufferBytes / (1024 * 1024)}MB"}, " +
+                                "backBuffer=${backBufferMs}ms(keyframe=$retainBackBufferFromKeyframe), " +
+                                "durations=${minBufferMs}/${maxBufferMs}/${bufferForPlaybackMs}/${bufferForPlaybackAfterRebufferMs}ms"
                         )
-                        .setBackBuffer(
-                            30000,
-                            true
-                        )
-                        .setBufferDurationsMs(
-                            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                            if (videoBufferMs <= 0) {
-                                DefaultLoadControl.DEFAULT_MAX_BUFFER_MS
-                            } else {
-                                videoBufferMs.toInt()
-                            },
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-                        ).build()
+
+                        DefaultLoadControl.Builder()
+                            .setTargetBufferBytes(resolvedTargetBufferBytes)
+                            .setPrioritizeTimeOverSizeThresholds(false)
+                            .setBackBuffer(backBufferMs, retainBackBufferFromKeyframe)
+                            .setBufferDurationsMs(
+                                minBufferMs,
+                                maxBufferMs,
+                                bufferForPlaybackMs,
+                                bufferForPlaybackAfterRebufferMs
+                            )
+                            .build()
+                    }
                 )
 
         // Because "Java rules" the media3 team hates to do open classes so we have to copy paste the entire thing to add a custom extractor
@@ -1440,11 +1472,28 @@ class CS3IPlayer : IPlayer {
             cacheFactory
         }
 
+        val resilientLoadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(5) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val exception = loadErrorInfo.exception
+                if (exception is HttpDataSource.InvalidResponseCodeException) {
+                    val code = exception.responseCode
+                    if (code == 401 || code == 403 || code == 404 || code == 410) {
+                        return TIME_UNSET
+                    }
+                    if (code == 408 || code == 429 || code in 500..599) {
+                        val shift = (loadErrorInfo.errorCount - 1).coerceIn(0, 4)
+                        return minOf(500L * (1L shl shift), 5_000L)
+                    }
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+
         val defaultMediaSourceFactory = if (dataSourceFactory != null) {
             DefaultMediaSourceFactory(dataSourceFactory, extractorFactor)
         } else {
             DefaultMediaSourceFactory(context, extractorFactor)
-        }
+        }.setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
         if (libass != null) {
             // Embedded MKV ASS tracks are drawn by libass instead of being converted to cues
             defaultMediaSourceFactory.setSubtitleParserFactory(
